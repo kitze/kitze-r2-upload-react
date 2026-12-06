@@ -1,0 +1,72 @@
+{
+  "name": "@kitze/r2-upload-react",
+  "version": "0.1.0",
+  "description": "Zero-dependency React 19 direct-to-R2 and S3 presigned upload hook, file validation, XHR progress and abort, and accessible image dropzone",
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./core": {
+      "types": "./dist/core.d.ts",
+      "import": "./dist/core.js"
+    },
+    "./react": {
+      "types": "./dist/react.d.ts",
+      "import": "./dist/react.js"
+    }
+  },
+  "scripts": {
+    "build": "node -e \"require('fs').rmSync('dist', { recursive: true, force: true })\" && tsup",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "prepublishOnly": "pnpm typecheck && pnpm test && pnpm build"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "license": "MIT",
+  "author": "Kitze",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kitze/kitze-r2-upload-react.git"
+  },
+  "homepage": "https://github.com/kitze/kitze-r2-upload-react#readme",
+  "bugs": {
+    "url": "https://github.com/kitze/kitze-r2-upload-react/issues"
+  },
+  "keywords": [
+    "react",
+    "cloudflare-r2",
+    "s3",
+    "presigned-url",
+    "file-upload",
+    "dropzone",
+    "laravel",
+    "typescript",
+    "kitze"
+  ],
+  "peerDependencies": {
+    "react": ">=19",
+    "react-dom": ">=19"
+  },
+  "devDependencies": {
+    "@testing-library/react": "^16.3.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "jsdom": "^26.1.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "tsup": "^8.5.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.4"
+  }
+}
