@@ -1,6 +1,6 @@
 {
   "name": "@kitze/r2-upload-react",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Zero-dependency React 19 direct-to-R2 and S3 presigned upload hook, file validation, XHR progress and abort, and accessible image dropzone",
   "type": "module",
   "sideEffects": false,

@@ -54,11 +54,16 @@ export interface R2ImageDropzoneProps<TConfirm = unknown> {
   presign: (request: PresignRequest, signal: AbortSignal) => Promise<PresignResponse>;
   /** Optional confirmation step after direct PUT upload succeeds. */
   confirm?: (uploaded: R2UploadedFile, signal: AbortSignal) => Promise<TConfirm>;
+  /** Optional resolver to extract a display URL from a completed upload (e.g. from `result.confirmed`). */
+  resolveDisplayUrl?: (result: R2UploadResult<TConfirm>) => string | null | undefined;
   /** Optional purpose string forwarded to `presign`. */
   purpose?: string;
   /** Validation rules. Defaults to `DEFAULT_IMAGE_MIME_TYPES`. */
   validation?: UploadValidationOptions & {
-    readDimensions?: (file: File) => Promise<ImageDimensions>;
+    readDimensions?: (
+      file: File,
+      signal?: AbortSignal,
+    ) => Promise<ImageDimensions>;
   };
   /** `<input accept>` attribute. Default: `"image/*,.heic,.heif"`. */
   accept?: string;
@@ -105,6 +110,7 @@ export function R2ImageDropzone<TConfirm = unknown>({
   onChange,
   presign,
   confirm,
+  resolveDisplayUrl,
   purpose,
   validation,
   accept = IMAGE_MEDIA_ACCEPT,
@@ -121,8 +127,11 @@ export function R2ImageDropzone<TConfirm = unknown>({
 }: R2ImageDropzoneProps<TConfirm>) {
   const inputRef = useRef<HTMLInputElement>(null);
   const dragDepthRef = useRef(0);
+  const previewUrlRef = useRef<string | null>(null);
+  const operationRef = useRef(0);
   const [isDragging, setIsDragging] = useState(false);
   const [localPreviewUrl, setLocalPreviewUrl] = useState<string | null>(null);
+  const [displayUrlError, setDisplayUrlError] = useState<Error | null>(null);
 
   const mergedLabels: Required<R2ImageDropzoneLabels> = {
     ...DEFAULT_LABELS,
@@ -130,7 +139,10 @@ export function R2ImageDropzone<TConfirm = unknown>({
   };
 
   const mergedValidation: UploadValidationOptions & {
-    readDimensions?: (file: File) => Promise<ImageDimensions>;
+    readDimensions?: (
+      file: File,
+      signal?: AbortSignal,
+    ) => Promise<ImageDimensions>;
   } = {
     allowedTypes: DEFAULT_IMAGE_MIME_TYPES,
     ...validation,
@@ -154,16 +166,29 @@ export function R2ImageDropzone<TConfirm = unknown>({
     },
   });
 
-  const revokeLocalPreview = useCallback(() => {
-    setLocalPreviewUrl((prev) => {
-      if (prev && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
-        URL.revokeObjectURL(prev);
-      }
-      return null;
-    });
+  const releasePreviewUrl = useCallback(() => {
+    const current = previewUrlRef.current;
+    previewUrlRef.current = null;
+    if (
+      current &&
+      typeof URL !== "undefined" &&
+      typeof URL.revokeObjectURL === "function"
+    ) {
+      URL.revokeObjectURL(current);
+    }
   }, []);
 
-  useEffect(() => revokeLocalPreview, [revokeLocalPreview]);
+  const clearLocalPreview = useCallback(() => {
+    releasePreviewUrl();
+    setLocalPreviewUrl(null);
+  }, [releasePreviewUrl]);
+
+  useEffect(() => {
+    return () => {
+      operationRef.current += 1;
+      releasePreviewUrl();
+    };
+  }, [releasePreviewUrl]);
 
   const handleFile = useCallback(
     async (file: File | undefined) => {
@@ -171,35 +196,67 @@ export function R2ImageDropzone<TConfirm = unknown>({
         return;
       }
 
+      const operation = ++operationRef.current;
+      setDisplayUrlError(null);
+
       if (
         typeof URL !== "undefined" &&
         typeof URL.createObjectURL === "function" &&
         file.type.startsWith("image/")
       ) {
+        releasePreviewUrl();
         const preview = URL.createObjectURL(file);
-        setLocalPreviewUrl((prev) => {
-          if (prev && typeof URL.revokeObjectURL === "function") {
-            URL.revokeObjectURL(prev);
-          }
-          return preview;
-        });
+        previewUrlRef.current = preview;
+        setLocalPreviewUrl(preview);
+      } else {
+        clearLocalPreview();
       }
 
       uploader.reset();
       const result = await uploader.upload(file);
+
+      if (operation !== operationRef.current) {
+        return;
+      }
+
+      clearLocalPreview();
+
       if (result) {
-        revokeLocalPreview();
-        onChange?.(result.publicUrl ?? result.uploadUrl, result);
-      } else {
-        revokeLocalPreview();
+        const displayUrl = resolveDisplayUrl?.(result) ?? result.publicUrl;
+        if (displayUrl) {
+          onChange?.(displayUrl, result);
+        } else {
+          const err = new Error(
+            "Upload succeeded but no public display URL was returned.",
+          );
+          setDisplayUrlError(err);
+          onUploadError?.(err);
+        }
       }
 
       if (inputRef.current) {
         inputRef.current.value = "";
       }
     },
-    [disabled, onChange, revokeLocalPreview, uploader],
+    [
+      clearLocalPreview,
+      disabled,
+      onChange,
+      onUploadError,
+      releasePreviewUrl,
+      resolveDisplayUrl,
+      uploader,
+    ],
   );
+
+  const handleCancel = () => {
+    operationRef.current += 1;
+    uploader.abort();
+    clearLocalPreview();
+    if (inputRef.current) {
+      inputRef.current.value = "";
+    }
+  };
 
   const handleDragEnter = (event: DragEvent<HTMLDivElement>) => {
     event.preventDefault();
@@ -264,17 +321,20 @@ export function R2ImageDropzone<TConfirm = unknown>({
   };
 
   const handleRemove = () => {
+    operationRef.current += 1;
+    setDisplayUrlError(null);
     uploader.reset();
-    revokeLocalPreview();
+    clearLocalPreview();
     onChange?.(null, null);
   };
 
+  const activeError = displayUrlError ?? uploader.error;
   const previewSrc = localPreviewUrl ?? value;
   const state = uploader.isUploading
     ? "uploading"
     : isDragging
       ? "dragging"
-      : uploader.error
+      : activeError
         ? "error"
         : previewSrc
           ? "filled"
@@ -348,7 +408,7 @@ export function R2ImageDropzone<TConfirm = unknown>({
           <button
             type="button"
             className={classNames?.button}
-            onClick={() => uploader.abort()}
+            onClick={handleCancel}
           >
             {mergedLabels.cancelButton}
           </button>
@@ -375,9 +435,9 @@ export function R2ImageDropzone<TConfirm = unknown>({
         ) : null}
       </div>
 
-      {uploader.error ? (
+      {activeError ? (
         <p role="alert" className={classNames?.error}>
-          {uploader.error.message}
+          {activeError.message}
         </p>
       ) : null}
     </div>

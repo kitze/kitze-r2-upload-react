@@ -260,4 +260,139 @@ describe("@kitze/r2-upload-react/core", () => {
     expect(res.publicId).toBe("upl_123");
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
+
+  it("settles uploadToPresignedUrl when progress callback throws and prevents send() on sync abort", async () => {
+    const mock1 = createMockXhr();
+    const file = new File([new Uint8Array(100)], "a.png", { type: "image/png" });
+    const promise1 = uploadToPresignedUrl({
+      url: "https://r2.example.com/put",
+      file,
+      onProgress: (p) => {
+        if (p.percent === 100) {
+          throw new Error("UI callback failed");
+        }
+      },
+      xhrFactory: () => mock1.xhr,
+    });
+    mock1.state.succeed(200);
+    await expect(promise1).resolves.toMatchObject({ status: 200 });
+
+    const mock2 = createMockXhr();
+    const sendSpy = vi.spyOn(mock2.xhr, "send");
+    const ctrl = new AbortController();
+    const promise2 = uploadToPresignedUrl({
+      url: "https://r2.example.com/put",
+      file,
+      signal: ctrl.signal,
+      onProgress: () => {
+        ctrl.abort();
+      },
+      xhrFactory: () => mock2.xhr,
+    });
+    await expect(promise2).rejects.toMatchObject({ code: "ABORTED" });
+    expect(sendSpy).not.toHaveBeenCalled();
+  });
+
+  it("cleans up abort listener on synchronous XHR open/header/send failure and supports form-based POST", async () => {
+    const file = new File([new Uint8Array(20)], "doc.png", { type: "image/png" });
+    const ctrl = new AbortController();
+    const mockErr = createMockXhr();
+    mockErr.xhr.setRequestHeader = () => {
+      throw new Error("Invalid header");
+    };
+    const abortSpy = vi.spyOn(mockErr.xhr, "abort");
+    await expect(
+      uploadToPresignedUrl({
+        url: "https://r2.example.com/put",
+        file,
+        contentType: "image/png",
+        signal: ctrl.signal,
+        xhrFactory: () => mockErr.xhr,
+      }),
+    ).rejects.toMatchObject({ code: "NETWORK_ERROR" });
+    ctrl.abort();
+    expect(abortSpy).not.toHaveBeenCalled();
+
+    const mockPost = createMockXhr();
+    const pPost = uploadToPresignedUrl({
+      url: "https://r2.example.com/post",
+      file,
+      method: "POST",
+      contentType: "image/png",
+      fields: { key: "uploads/doc.png", policy: "abc" },
+      xhrFactory: () => mockPost.xhr,
+    });
+    mockPost.state.succeed(204);
+    await pPost;
+    expect(mockPost.state.method).toBe("POST");
+    expect(mockPost.state.headers["Content-Type"]).toBeUndefined();
+    expect(mockPost.state.body).toBeInstanceOf(FormData);
+    const fd = mockPost.state.body as FormData;
+    expect(fd.get("key")).toBe("uploads/doc.png");
+    expect(fd.get("policy")).toBe("abc");
+    expect(fd.get("file")).toBe(file);
+  });
+
+  it("preserves abort and stream errors in createHttpPresignClient", async () => {
+    const file = new File([new Uint8Array(10)], "a.png", { type: "image/png" });
+
+    // Body read AbortError when signal is aborted
+    const ctrl = new AbortController();
+    const presignAbort = createHttpPresignClient("/presign", {
+      fetchFn: async () =>
+        ({
+          ok: true,
+          status: 200,
+          json: async () => {
+            ctrl.abort();
+            throw new DOMException("Aborted", "AbortError");
+          },
+        }) as unknown as Response,
+    });
+    await expect(
+      presignAbort(
+        { file, fileName: "a.png", contentType: "image/png", size: 10 },
+        ctrl.signal,
+      ),
+    ).rejects.toMatchObject({ code: "ABORTED" });
+
+    // Non-SyntaxError transport failure propagates
+    const presignTypeErr = createHttpPresignClient("/presign", {
+      fetchFn: async () =>
+        ({
+          ok: true,
+          status: 200,
+          json: async () => {
+            throw new TypeError("Stream closed");
+          },
+        }) as unknown as Response,
+    });
+    await expect(
+      presignTypeErr(
+        { file, fileName: "a.png", contentType: "image/png", size: 10 },
+        new AbortController().signal,
+      ),
+    ).rejects.toBeInstanceOf(TypeError);
+
+    // Invalid JSON on HTTP 200 reports invalid JSON, while HTTP 500 falls back to HTTP_ERROR
+    const presignBadJson200 = createHttpPresignClient("/presign", {
+      fetchFn: async () => new Response("not-json", { status: 200 }),
+    });
+    await expect(
+      presignBadJson200(
+        { file, fileName: "a.png", contentType: "image/png", size: 10 },
+        new AbortController().signal,
+      ),
+    ).rejects.toThrow("invalid JSON");
+
+    const presignBadJson500 = createHttpPresignClient("/presign", {
+      fetchFn: async () => new Response("<html>500</html>", { status: 500 }),
+    });
+    await expect(
+      presignBadJson500(
+        { file, fileName: "a.png", contentType: "image/png", size: 10 },
+        new AbortController().signal,
+      ),
+    ).rejects.toMatchObject({ code: "HTTP_ERROR", status: 500 });
+  });
 });

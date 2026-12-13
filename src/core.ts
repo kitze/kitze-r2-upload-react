@@ -281,10 +281,26 @@ export function validateUploadFile(
   };
 }
 
+export interface ImageDimensionsOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
 /**
  * Measures natural pixel dimensions of an image Blob/File in browser environments.
  */
-export function getImageDimensions(file: Blob): Promise<ImageDimensions> {
+export function getImageDimensions(
+  file: Blob,
+  options: ImageDimensionsOptions = {},
+): Promise<ImageDimensions> {
+  const { signal, timeoutMs } = options;
+
+  if (signal?.aborted) {
+    return Promise.reject(
+      new UploadTransferError("ABORTED", "Image dimension inspection aborted."),
+    );
+  }
+
   return new Promise((resolve, reject) => {
     if (
       typeof URL === "undefined" ||
@@ -295,41 +311,98 @@ export function getImageDimensions(file: Blob): Promise<ImageDimensions> {
       return;
     }
 
-    const objectUrl = URL.createObjectURL(file);
     const img = new Image();
+    const objectUrl = URL.createObjectURL(file);
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
 
     const cleanup = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      if (signal) {
+        signal.removeEventListener("abort", onAbort);
+      }
       img.onload = null;
       img.onerror = null;
       URL.revokeObjectURL(objectUrl);
     };
 
+    const finishResolve = (dims: ImageDimensions) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      resolve(dims);
+    };
+
+    const finishReject = (err: Error) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const onAbort = () => {
+      finishReject(
+        new UploadTransferError("ABORTED", "Image dimension inspection aborted."),
+      );
+    };
+
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    if (typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      timer = setTimeout(() => {
+        finishReject(
+          new UploadTransferError("TIMEOUT", "Image dimension inspection timed out."),
+        );
+      }, timeoutMs);
+    }
+
     img.onload = () => {
       const width = img.naturalWidth || img.width;
       const height = img.naturalHeight || img.height;
-      cleanup();
       if (width > 0 && height > 0) {
-        resolve({ width, height });
+        finishResolve({ width, height });
       } else {
-        reject(new Error("Could not read image dimensions."));
+        finishReject(new Error("Could not read image dimensions."));
       }
     };
 
     img.onerror = () => {
-      cleanup();
-      reject(new Error("File is not a readable image."));
+      finishReject(new Error("File is not a readable image."));
     };
 
-    img.src = objectUrl;
+    try {
+      img.src = objectUrl;
+    } catch (cause) {
+      finishReject(
+        cause instanceof Error ? cause : new Error("Could not load image."),
+      );
+    }
   });
 }
 
 export async function validateUploadFileWithDimensions(
   file: File,
   options: UploadValidationOptions & {
-    readDimensions?: (file: File) => Promise<ImageDimensions>;
+    readDimensions?: (
+      file: File,
+      signal?: AbortSignal,
+    ) => Promise<ImageDimensions>;
+    signal?: AbortSignal;
   } = {},
 ): Promise<UploadValidationResult> {
+  if (options.signal?.aborted) {
+    throw new UploadTransferError("ABORTED", "Upload aborted.");
+  }
+
   const base = validateUploadFile(file, options);
   if (!base.valid) {
     return base;
@@ -345,11 +418,20 @@ export async function validateUploadFileWithDimensions(
     return base;
   }
 
-  const reader = options.readDimensions ?? getImageDimensions;
   let dimensions: ImageDimensions;
   try {
-    dimensions = await reader(file);
-  } catch {
+    dimensions = options.readDimensions
+      ? await options.readDimensions(file, options.signal)
+      : await getImageDimensions(file, { signal: options.signal });
+  } catch (caught) {
+    if (
+      options.signal?.aborted ||
+      (caught instanceof UploadTransferError && caught.code === "ABORTED")
+    ) {
+      throw caught instanceof Error
+        ? caught
+        : new UploadTransferError("ABORTED", "Upload aborted.");
+    }
     return {
       valid: false,
       contentType: base.contentType,
@@ -442,6 +524,8 @@ export interface UploadToPresignedUrlOptions {
   method?: "PUT" | "POST";
   contentType?: string;
   headers?: Record<string, string>;
+  /** Optional policy fields for S3/R2 form-based presigned POST (`multipart/form-data`). */
+  fields?: Record<string, string>;
   withCredentials?: boolean;
   timeoutMs?: number;
   signal?: AbortSignal;
@@ -488,6 +572,7 @@ export function uploadToPresignedUrl(
     method = "PUT",
     contentType,
     headers,
+    fields,
     withCredentials = false,
     timeoutMs,
     signal,
@@ -527,6 +612,17 @@ export function uploadToPresignedUrl(
       resolve(result);
     };
 
+    const notifyProgress = (progress: UploadProgress) => {
+      if (!onProgress) {
+        return;
+      }
+      try {
+        onProgress(progress);
+      } catch {
+        // Isolate progress callback errors so transport settlement never hangs.
+      }
+    };
+
     const onAbort = () => {
       try {
         xhr.abort();
@@ -540,84 +636,117 @@ export function uploadToPresignedUrl(
       signal.addEventListener("abort", onAbort, { once: true });
     }
 
-    xhr.open(method, url, true);
-    xhr.withCredentials = withCredentials;
+    try {
+      xhr.open(method, url, true);
+      xhr.withCredentials = withCredentials;
 
-    if (typeof timeoutMs === "number" && timeoutMs > 0) {
-      xhr.timeout = timeoutMs;
-    }
-
-    const headerMap = new Map<string, [string, string]>();
-    if (contentType) {
-      headerMap.set("content-type", ["Content-Type", contentType]);
-    }
-    if (headers) {
-      for (const [key, value] of Object.entries(headers)) {
-        headerMap.set(key.toLowerCase(), [key, value]);
+      if (typeof timeoutMs === "number" && timeoutMs > 0) {
+        xhr.timeout = timeoutMs;
       }
-    }
-    for (const [, [key, value]] of headerMap) {
-      xhr.setRequestHeader(key, value);
-    }
 
-    if (xhr.upload) {
-      xhr.upload.onprogress = (event) => {
-        const total = event.lengthComputable && event.total > 0 ? event.total : file.size;
-        const loaded = Math.min(event.loaded, total || event.loaded);
-        const percent =
-          total > 0 ? Math.min(100, Math.max(0, Math.round((loaded / total) * 100))) : 0;
-        onProgress?.({ loaded, total, percent });
+      const isFormPost = method === "POST" && fields !== undefined;
+      const headerMap = new Map<string, [string, string]>();
+      if (contentType && !isFormPost) {
+        headerMap.set("content-type", ["Content-Type", contentType]);
+      }
+      if (headers) {
+        for (const [key, value] of Object.entries(headers)) {
+          if (isFormPost && key.toLowerCase() === "content-type") {
+            continue;
+          }
+          headerMap.set(key.toLowerCase(), [key, value]);
+        }
+      }
+      for (const [, [key, value]] of headerMap) {
+        xhr.setRequestHeader(key, value);
+      }
+
+      if (xhr.upload) {
+        xhr.upload.onprogress = (event) => {
+          if (settled) {
+            return;
+          }
+          const total = event.lengthComputable && event.total > 0 ? event.total : file.size;
+          const loaded = Math.min(event.loaded, total || event.loaded);
+          const percent =
+            total > 0 ? Math.min(100, Math.max(0, Math.round((loaded / total) * 100))) : 0;
+          notifyProgress({ loaded, total, percent });
+        };
+      }
+
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) {
+          notifyProgress({ loaded: file.size, total: file.size, percent: 100 });
+          const rawHeaders =
+            typeof xhr.getAllResponseHeaders === "function"
+              ? xhr.getAllResponseHeaders()
+              : "";
+          const parsedHeaders = parseResponseHeaders(rawHeaders);
+          const etag =
+            (typeof xhr.getResponseHeader === "function"
+              ? xhr.getResponseHeader("ETag")
+              : null) ??
+            parsedHeaders["etag"] ??
+            null;
+          succeed({
+            status: xhr.status,
+            etag,
+            headers: parsedHeaders,
+          });
+          return;
+        }
+
+        fail(
+          new UploadTransferError(
+            "HTTP_ERROR",
+            `Upload failed with HTTP ${xhr.status}.`,
+            {
+              status: xhr.status,
+              responseText: typeof xhr.responseText === "string" ? xhr.responseText : undefined,
+            },
+          ),
+        );
       };
-    }
 
-    xhr.onload = () => {
-      if (xhr.status >= 200 && xhr.status < 300) {
-        onProgress?.({ loaded: file.size, total: file.size, percent: 100 });
-        const rawHeaders =
-          typeof xhr.getAllResponseHeaders === "function"
-            ? xhr.getAllResponseHeaders()
-            : "";
-        const parsedHeaders = parseResponseHeaders(rawHeaders);
-        const etag =
-          (typeof xhr.getResponseHeader === "function"
-            ? xhr.getResponseHeader("ETag")
-            : null) ??
-          parsedHeaders["etag"] ??
-          null;
-        succeed({
-          status: xhr.status,
-          etag,
-          headers: parsedHeaders,
-        });
+      xhr.onerror = () => {
+        fail(new UploadTransferError("NETWORK_ERROR", "Network error during upload."));
+      };
+
+      xhr.ontimeout = () => {
+        fail(new UploadTransferError("TIMEOUT", "Upload timed out."));
+      };
+
+      xhr.onabort = () => {
+        fail(new UploadTransferError("ABORTED", "Upload aborted."));
+      };
+
+      notifyProgress({ loaded: 0, total: file.size, percent: 0 });
+
+      if (settled || signal?.aborted) {
+        if (!settled) {
+          onAbort();
+        }
         return;
       }
 
+      if (isFormPost) {
+        const formData = new FormData();
+        for (const [key, value] of Object.entries(fields)) {
+          formData.append(key, value);
+        }
+        formData.append("file", file);
+        xhr.send(formData);
+      } else {
+        xhr.send(file);
+      }
+    } catch (cause) {
       fail(
         new UploadTransferError(
-          "HTTP_ERROR",
-          `Upload failed with HTTP ${xhr.status}.`,
-          {
-            status: xhr.status,
-            responseText: typeof xhr.responseText === "string" ? xhr.responseText : undefined,
-          },
+          "NETWORK_ERROR",
+          cause instanceof Error ? cause.message : "Could not initialize upload.",
         ),
       );
-    };
-
-    xhr.onerror = () => {
-      fail(new UploadTransferError("NETWORK_ERROR", "Network error during upload."));
-    };
-
-    xhr.ontimeout = () => {
-      fail(new UploadTransferError("TIMEOUT", "Upload timed out."));
-    };
-
-    xhr.onabort = () => {
-      fail(new UploadTransferError("ABORTED", "Upload aborted."));
-    };
-
-    onProgress?.({ loaded: 0, total: file.size, percent: 0 });
-    xhr.send(file);
+    }
   });
 }
 
@@ -636,6 +765,8 @@ export interface PresignResponse {
   publicId?: string;
   method?: "PUT" | "POST";
   headers?: Record<string, string>;
+  /** Optional policy fields for S3/R2 form-based presigned POST. */
+  fields?: Record<string, string>;
   expiresAt?: string | number;
   meta?: Record<string, unknown>;
 }
@@ -697,7 +828,25 @@ export function createHttpPresignClient(
       }),
     });
 
-    const data = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+    let data: Record<string, unknown> | null;
+    try {
+      const parsed = (await response.json()) as unknown;
+      data =
+        parsed && typeof parsed === "object" && !Array.isArray(parsed)
+          ? (parsed as Record<string, unknown>)
+          : null;
+    } catch (error) {
+      if (signal.aborted) {
+        throw new UploadTransferError("ABORTED", "Presign request aborted.");
+      }
+      if (!(error instanceof SyntaxError)) {
+        throw error;
+      }
+      if (response.ok) {
+        throw new Error("Presign response contained invalid JSON.");
+      }
+      data = null;
+    }
 
     if (!response.ok) {
       const msg =
@@ -727,6 +876,11 @@ export function createHttpPresignClient(
       rawHeaders && typeof rawHeaders === "object" && !Array.isArray(rawHeaders)
         ? (rawHeaders as Record<string, string>)
         : undefined;
+    const rawFields = data?.["fields"];
+    const presignFields =
+      rawFields && typeof rawFields === "object" && !Array.isArray(rawFields)
+        ? (rawFields as Record<string, string>)
+        : undefined;
 
     return {
       uploadUrl,
@@ -735,6 +889,7 @@ export function createHttpPresignClient(
       publicId,
       method: data?.["method"] === "POST" ? "POST" : "PUT",
       headers: presignHeaders,
+      ...(presignFields ? { fields: presignFields } : {}),
       expiresAt:
         typeof data?.["expiresAt"] === "string" || typeof data?.["expiresAt"] === "number"
           ? data["expiresAt"]

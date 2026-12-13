@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
 import {
   UploadTransferError,
@@ -12,8 +19,12 @@ import {
   type UploadValidationOptions,
 } from "../core";
 
+const useIsomorphicLayoutEffect =
+  typeof window !== "undefined" ? useLayoutEffect : useEffect;
+
 export type R2UploadStatus =
   | "idle"
+  | "queued"
   | "validating"
   | "presigning"
   | "uploading"
@@ -62,7 +73,10 @@ export interface UseR2UploadOptions<TConfirm = unknown> {
   purpose?: string;
   /** Client-side file validation rules (MIME allowlist, maxBytes, image dimensions). */
   validation?: UploadValidationOptions & {
-    readDimensions?: (file: File) => Promise<ImageDimensions>;
+    readDimensions?: (
+      file: File,
+      signal?: AbortSignal,
+    ) => Promise<ImageDimensions>;
   };
   /** Max concurrent uploads for `uploadMany`. Default: `3`. */
   concurrency?: number;
@@ -87,7 +101,7 @@ export interface UseR2UploadReturn<TConfirm = unknown> {
   status: "idle" | "uploading" | "success" | "error" | "aborted";
   /** Aggregate progress `0..100` across tracked items. */
   progress: number;
-  /** `true` while any upload is validating, presigning, uploading, or confirming. */
+  /** `true` while any upload is queued, validating, presigning, uploading, or confirming. */
   isUploading: boolean;
   /** Latest successful upload result, or `null`. */
   result: R2UploadResult<TConfirm> | null;
@@ -132,11 +146,75 @@ function isAbortError(error: unknown, signal?: AbortSignal): boolean {
 
 function isActiveStatus(status: R2UploadStatus): boolean {
   return (
+    status === "queued" ||
     status === "validating" ||
     status === "presigning" ||
     status === "uploading" ||
     status === "confirming"
   );
+}
+
+function notifyObserver<T>(
+  callback: ((value: T) => void) | undefined,
+  value: T,
+): void {
+  if (!callback) {
+    return;
+  }
+  try {
+    void Promise.resolve(callback(value)).catch(() => {
+      // Isolate observer rejections from upload state transitions.
+    });
+  } catch {
+    // Isolate observer exceptions from upload state transitions.
+  }
+}
+
+function raceWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+): Promise<T> {
+  if (signal.aborted) {
+    void promise.catch(() => {});
+    return Promise.reject(new UploadTransferError("ABORTED", "Upload aborted."));
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+
+    const cleanup = () => {
+      signal.removeEventListener("abort", onAbort);
+    };
+
+    const onAbort = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      reject(new UploadTransferError("ABORTED", "Upload aborted."));
+    };
+
+    signal.addEventListener("abort", onAbort, { once: true });
+
+    promise.then(
+      (value) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        resolve(value);
+      },
+      (err) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        reject(err);
+      },
+    );
+  });
 }
 
 /**
@@ -149,14 +227,19 @@ export function useR2Upload<TConfirm = unknown>(
 ): UseR2UploadReturn<TConfirm> {
   const [items, setItems] = useState<R2UploadItem<TConfirm>[]>([]);
   const controllersRef = useRef<Map<string, AbortController>>(new Map());
+  const generationRef = useRef(0);
   const optionsRef = useRef(options);
-  optionsRef.current = options;
+
+  useIsomorphicLayoutEffect(() => {
+    optionsRef.current = options;
+  }, [options]);
 
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      generationRef.current += 1;
       for (const controller of controllersRef.current.values()) {
         controller.abort();
       }
@@ -170,93 +253,123 @@ export function useR2Upload<TConfirm = unknown>(
       patch:
         | Partial<R2UploadItem<TConfirm>>
         | ((current: R2UploadItem<TConfirm>) => R2UploadItem<TConfirm>),
-    ): R2UploadItem<TConfirm> | null => {
+    ): void => {
       if (!mountedRef.current) {
-        return null;
+        return;
       }
-      let updated: R2UploadItem<TConfirm> | null = null;
       setItems((previous) =>
         previous.map((item) => {
           if (item.id !== id) {
             return item;
           }
-          updated =
-            typeof patch === "function" ? patch(item) : { ...item, ...patch };
-          return updated;
+          return typeof patch === "function" ? patch(item) : { ...item, ...patch };
         }),
       );
-      return updated;
     },
     [],
   );
 
-  const upload = useCallback(
-    async (file: File): Promise<R2UploadResult<TConfirm> | null> => {
-      const id = createUploadId();
-      const controller = new AbortController();
+  const runUpload = useCallback(
+    async (
+      file: File,
+      existingEntry?: {
+        id: string;
+        controller: AbortController;
+        initialItem: R2UploadItem<TConfirm>;
+      },
+    ): Promise<R2UploadResult<TConfirm> | null> => {
+      if (!mountedRef.current) {
+        return null;
+      }
+
+      const config = optionsRef.current;
+      const id = existingEntry?.id ?? createUploadId();
+      const controller = existingEntry?.controller ?? new AbortController();
+
+      if (controller.signal.aborted) {
+        updateItem(id, { status: "aborted", error: null });
+        controllersRef.current.delete(id);
+        return null;
+      }
+
       controllersRef.current.set(id, controller);
 
-      const initialItem: R2UploadItem<TConfirm> = {
-        id,
-        file,
-        contentType: file.type || "application/octet-stream",
-        status: "validating",
-        progress: 0,
-        result: null,
-        error: null,
-        validationError: null,
-      };
+      let snapshot: R2UploadItem<TConfirm> = existingEntry
+        ? { ...existingEntry.initialItem, status: "validating" }
+        : {
+            id,
+            file,
+            contentType: file.type || "application/octet-stream",
+            status: "validating",
+            progress: 0,
+            result: null,
+            error: null,
+            validationError: null,
+          };
 
-      if (mountedRef.current) {
-        setItems((previous) => [...previous, initialItem]);
+      if (existingEntry) {
+        updateItem(id, { ...snapshot });
+      } else if (mountedRef.current) {
+        setItems((previous) => [...previous, { ...snapshot }]);
       }
-      optionsRef.current.onUploadStart?.(initialItem);
 
       try {
-        const validationResult = await validateUploadFileWithDimensions(
-          file,
-          optionsRef.current.validation,
+        notifyObserver(optionsRef.current.onUploadStart, { ...snapshot });
+
+        const validationResult = await raceWithAbort(
+          validateUploadFileWithDimensions(file, {
+            ...config.validation,
+            signal: controller.signal,
+          }),
+          controller.signal,
         );
 
         if (controller.signal.aborted) {
-          updateItem(id, { status: "aborted", error: null });
+          snapshot = { ...snapshot, status: "aborted", error: null };
+          updateItem(id, { ...snapshot });
           return null;
         }
 
         if (!validationResult.valid) {
           const err = new UploadValidationException(validationResult.error);
-          const failedItem: R2UploadItem<TConfirm> = {
-            ...initialItem,
-            contentType: validationResult.contentType ?? initialItem.contentType,
+          snapshot = {
+            ...snapshot,
+            contentType: validationResult.contentType ?? snapshot.contentType,
             status: "error",
             error: err,
             validationError: validationResult.error,
           };
-          updateItem(id, failedItem);
-          optionsRef.current.onUploadError?.(failedItem);
+          updateItem(id, { ...snapshot });
+          notifyObserver(optionsRef.current.onUploadError, { ...snapshot });
           return null;
         }
 
         const contentType = validationResult.contentType;
-        updateItem(id, { contentType, status: "presigning" });
+        snapshot = { ...snapshot, contentType, status: "presigning" };
+        updateItem(id, { ...snapshot });
 
-        const presigned = await optionsRef.current.presign(
-          {
-            file,
-            fileName: file.name,
-            contentType,
-            size: file.size,
-            purpose: optionsRef.current.purpose,
-          },
+        const presigned = await raceWithAbort(
+          config.presign(
+            {
+              file,
+              fileName: file.name,
+              contentType,
+              size: file.size,
+              purpose: config.purpose,
+            },
+            controller.signal,
+          ),
           controller.signal,
         );
 
         if (controller.signal.aborted) {
-          updateItem(id, { status: "aborted", error: null });
+          snapshot = { ...snapshot, status: "aborted", error: null };
+          updateItem(id, { ...snapshot });
           return null;
         }
 
-        updateItem(id, { status: "uploading", progress: 0 });
+        snapshot = { ...snapshot, status: "uploading", progress: 0 };
+        updateItem(id, { ...snapshot });
 
         const transfer = await uploadToPresignedUrl({
           url: presigned.uploadUrl,
@@ -264,29 +377,31 @@ export function useR2Upload<TConfirm = unknown>(
           method: presigned.method ?? "PUT",
           contentType,
           headers: {
-            ...(optionsRef.current.headers ?? {}),
+            ...(config.headers ?? {}),
             ...(presigned.headers ?? {}),
           },
-          timeoutMs: optionsRef.current.timeoutMs,
+          fields: presigned.fields,
+          timeoutMs: config.timeoutMs,
           signal: controller.signal,
-          xhrFactory: optionsRef.current.xhrFactory,
+          xhrFactory: config.xhrFactory,
           onProgress: (p) => {
             if (!mountedRef.current || controller.signal.aborted) {
               return;
             }
-            const nextItem: R2UploadItem<TConfirm> = {
-              ...initialItem,
+            snapshot = {
+              ...snapshot,
               contentType,
               status: "uploading",
               progress: p.percent,
             };
             updateItem(id, { progress: p.percent });
-            optionsRef.current.onUploadProgress?.(nextItem);
+            notifyObserver(optionsRef.current.onUploadProgress, { ...snapshot });
           },
         });
 
         if (controller.signal.aborted) {
-          updateItem(id, { status: "aborted", error: null });
+          snapshot = { ...snapshot, status: "aborted", error: null };
+          updateItem(id, { ...snapshot });
           return null;
         }
 
@@ -306,14 +421,16 @@ export function useR2Upload<TConfirm = unknown>(
         };
 
         let confirmed: TConfirm | undefined;
-        if (optionsRef.current.confirm) {
-          updateItem(id, { status: "confirming", progress: 100 });
-          confirmed = await optionsRef.current.confirm(
-            uploaded,
+        if (config.confirm) {
+          snapshot = { ...snapshot, status: "confirming", progress: 100 };
+          updateItem(id, { ...snapshot });
+          confirmed = await raceWithAbort(
+            config.confirm(uploaded, controller.signal),
             controller.signal,
           );
           if (controller.signal.aborted) {
-            updateItem(id, { status: "aborted", error: null });
+            snapshot = { ...snapshot, status: "aborted", error: null };
+            updateItem(id, { ...snapshot });
             return null;
           }
         }
@@ -323,8 +440,8 @@ export function useR2Upload<TConfirm = unknown>(
           ...(confirmed !== undefined ? { confirmed } : {}),
         };
 
-        const doneItem: R2UploadItem<TConfirm> = {
-          ...initialItem,
+        snapshot = {
+          ...snapshot,
           contentType,
           status: "success",
           progress: 100,
@@ -333,23 +450,24 @@ export function useR2Upload<TConfirm = unknown>(
           validationError: null,
         };
 
-        updateItem(id, doneItem);
-        optionsRef.current.onUploadComplete?.(doneItem);
+        updateItem(id, { ...snapshot });
+        notifyObserver(optionsRef.current.onUploadComplete, { ...snapshot });
         return finalResult;
       } catch (caught) {
         if (isAbortError(caught, controller.signal)) {
-          updateItem(id, { status: "aborted", error: null });
+          snapshot = { ...snapshot, status: "aborted", error: null };
+          updateItem(id, { ...snapshot });
           return null;
         }
         const err =
           caught instanceof Error ? caught : new Error(String(caught));
-        const failedItem: R2UploadItem<TConfirm> = {
-          ...initialItem,
+        snapshot = {
+          ...snapshot,
           status: "error",
           error: err,
         };
-        updateItem(id, { status: "error", error: err });
-        optionsRef.current.onUploadError?.(failedItem);
+        updateItem(id, { ...snapshot });
+        notifyObserver(optionsRef.current.onUploadError, { ...snapshot });
         return null;
       } finally {
         controllersRef.current.delete(id);
@@ -358,34 +476,79 @@ export function useR2Upload<TConfirm = unknown>(
     [updateItem],
   );
 
+  const upload = useCallback(
+    async (file: File): Promise<R2UploadResult<TConfirm> | null> =>
+      runUpload(file),
+    [runUpload],
+  );
+
   const uploadMany = useCallback(
     async (
       files: File[] | FileList,
     ): Promise<Array<R2UploadResult<TConfirm> | null>> => {
       const list = Array.from(files);
-      if (list.length === 0) {
-        return [];
+      if (list.length === 0 || !mountedRef.current) {
+        return list.map(() => null);
       }
-      const concurrency = Math.max(1, optionsRef.current.concurrency ?? 3);
+      const requested = optionsRef.current.concurrency ?? 3;
+      const concurrency = Number.isFinite(requested)
+        ? Math.max(1, Math.floor(requested))
+        : 3;
+      const generation = generationRef.current;
+
+      const entries = list.map((file) => {
+        const id = createUploadId();
+        const controller = new AbortController();
+        controllersRef.current.set(id, controller);
+        const initialItem: R2UploadItem<TConfirm> = {
+          id,
+          file,
+          contentType: file.type || "application/octet-stream",
+          status: "queued",
+          progress: 0,
+          result: null,
+          error: null,
+          validationError: null,
+        };
+        return { id, file, controller, initialItem };
+      });
+
+      if (mountedRef.current) {
+        setItems((previous) => [
+          ...previous,
+          ...entries.map((entry) => entry.initialItem),
+        ]);
+      }
+
       const results = new Array<R2UploadResult<TConfirm> | null>(list.length).fill(null);
       let cursor = 0;
 
       const worker = async () => {
-        while (cursor < list.length) {
+        while (
+          mountedRef.current &&
+          generation === generationRef.current &&
+          cursor < entries.length
+        ) {
           const index = cursor;
           cursor += 1;
-          const file = list[index];
-          if (file) {
-            results[index] = await upload(file);
+          const entry = entries[index];
+          if (entry) {
+            results[index] = await runUpload(entry.file, entry);
           }
         }
       };
 
-      const workerCount = Math.min(concurrency, list.length);
+      const workerCount = Math.min(concurrency, entries.length);
       await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
+      // Clean up any remaining unstarted controllers if aborted/reset mid-batch.
+      for (const entry of entries) {
+        controllersRef.current.delete(entry.id);
+      }
+
       return results;
     },
-    [upload],
+    [runUpload],
   );
 
   const abort = useCallback(
@@ -401,6 +564,7 @@ export function useR2Upload<TConfirm = unknown>(
         );
         return;
       }
+      generationRef.current += 1;
       for (const [activeId, controller] of controllersRef.current.entries()) {
         controller.abort();
         controllersRef.current.delete(activeId);
@@ -430,6 +594,7 @@ export function useR2Upload<TConfirm = unknown>(
   }, []);
 
   const reset = useCallback(() => {
+    generationRef.current += 1;
     for (const controller of controllersRef.current.values()) {
       controller.abort();
     }
@@ -446,22 +611,32 @@ export function useR2Upload<TConfirm = unknown>(
     let status: "idle" | "uploading" | "success" | "error" | "aborted" = "idle";
     if (isUploading) {
       status = "uploading";
-    } else if (latest) {
-      if (latest.status === "success") {
-        status = "success";
-      } else if (latest.status === "error") {
-        status = "error";
-      } else if (latest.status === "aborted") {
-        status = "aborted";
-      }
+    } else if (items.some((item) => item.status === "error")) {
+      status = "error";
+    } else if (items.some((item) => item.status === "aborted")) {
+      status = "aborted";
+    } else if (items.length > 0) {
+      status = "success";
     }
 
-    const progress =
-      items.length === 0
-        ? 0
-        : Math.round(
-            items.reduce((sum, item) => sum + item.progress, 0) / items.length,
-          );
+    let progress = 0;
+    if (items.length > 0) {
+      const totalBytes = items.reduce(
+        (sum, item) => sum + Math.max(0, item.file.size),
+        0,
+      );
+      if (totalBytes > 0) {
+        const completedBytes = items.reduce(
+          (sum, item) => sum + (Math.max(0, item.file.size) * item.progress) / 100,
+          0,
+        );
+        progress = Math.round((completedBytes / totalBytes) * 100);
+      } else {
+        progress = Math.round(
+          items.reduce((sum, item) => sum + item.progress, 0) / items.length,
+        );
+      }
+    }
 
     let result: R2UploadResult<TConfirm> | null = null;
     let error: Error | null = null;

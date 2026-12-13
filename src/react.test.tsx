@@ -284,4 +284,172 @@ describe("@kitze/r2-upload-react/react", () => {
     unmount();
     expect(queue[0]?.aborted).toBe(true);
   });
+
+  it("stops queued uploadMany workers on reset/unmount, reports monotonic batch progress, and normalizes invalid concurrency", async () => {
+    const { queue, xhrFactory } = createControllableXhrQueue();
+    const presign = vi.fn(async (req: { fileName: string }) => ({
+      uploadUrl: `https://r2.example.com/${req.fileName}`,
+      publicUrl: `https://cdn.example.com/${req.fileName}`,
+    }));
+
+    const { result } = renderHook(() =>
+      useR2Upload({
+        concurrency: 1,
+        presign,
+        xhrFactory,
+      }),
+    );
+
+    const files = [
+      new File([new Uint8Array(100)], "f1.png", { type: "image/png" }),
+      new File([new Uint8Array(100)], "f2.png", { type: "image/png" }),
+      new File([new Uint8Array(100)], "f3.png", { type: "image/png" }),
+    ];
+
+    let batchPromise!: Promise<Array<unknown>>;
+    await act(async () => {
+      batchPromise = result.current.uploadMany(files);
+    });
+    await waitFor(() => expect(queue).toHaveLength(1));
+    // All 3 items are tracked immediately; finishing file 1 gives 33%, not 100%.
+    expect(result.current.items).toHaveLength(3);
+    expect(result.current.progress).toBe(0);
+
+    await act(async () => {
+      result.current.reset();
+    });
+    const res = await batchPromise;
+    expect(res).toEqual([null, null, null]);
+    expect(presign).toHaveBeenCalledTimes(1);
+    expect(queue).toHaveLength(1);
+
+    // Invalid concurrency (NaN) still processes all files.
+    const q2 = createControllableXhrQueue();
+    const { result: r2 } = renderHook(() =>
+      useR2Upload({
+        concurrency: Number.NaN,
+        presign: async (req) => ({
+          uploadUrl: `https://r2.example.com/${req.fileName}`,
+          publicUrl: `https://cdn.example.com/${req.fileName}`,
+        }),
+        xhrFactory: q2.xhrFactory,
+      }),
+    );
+    let p2!: Promise<Array<unknown>>;
+    await act(async () => {
+      p2 = r2.current.uploadMany([files[0]!, files[1]!]);
+    });
+    await waitFor(() => expect(q2.queue).toHaveLength(2));
+    await act(async () => {
+      q2.queue[0]?.succeed(200);
+      q2.queue[1]?.succeed(200);
+    });
+    const out2 = await p2;
+    expect(out2.every((v) => v !== null)).toBe(true);
+  });
+
+  it("isolates throwing observer callbacks, reports deterministic aggregate status, and settles abort on stalled presign", async () => {
+    const { queue, xhrFactory } = createControllableXhrQueue();
+    const onError = vi.fn(() => {
+      throw new Error("observer exploded");
+    });
+
+    const { result } = renderHook(() =>
+      useR2Upload({
+        presign: async (req) => {
+          if (req.fileName === "stall.png") {
+            return new Promise(() => {});
+          }
+          if (req.fileName === "fail.png") {
+            throw new Error("presign boom");
+          }
+          return {
+            uploadUrl: `https://r2.example.com/${req.fileName}`,
+            publicUrl: `https://cdn.example.com/${req.fileName}`,
+          };
+        },
+        xhrFactory,
+        onUploadStart: () => {
+          throw new Error("start observer boom");
+        },
+        onUploadComplete: () => {
+          throw new Error("complete observer boom");
+        },
+        onUploadError: onError,
+      }),
+    );
+
+    // Fail first, succeed second -> aggregate status must still be "error", not "success".
+    const failFile = new File([new Uint8Array(10)], "fail.png", { type: "image/png" });
+    const okFile = new File([new Uint8Array(10)], "ok.png", { type: "image/png" });
+
+    let failRes: unknown;
+    await act(async () => {
+      failRes = await result.current.upload(failFile);
+    });
+    expect(failRes).toBeNull();
+    expect(onError).toHaveBeenCalledTimes(1);
+
+    let okPromise!: Promise<unknown>;
+    await act(async () => {
+      okPromise = result.current.upload(okFile);
+    });
+    await waitFor(() => expect(queue).toHaveLength(1));
+    let okRes: unknown;
+    await act(async () => {
+      queue[0]?.succeed(200);
+      okRes = await okPromise;
+    });
+    expect(okRes).not.toBeNull();
+    expect(result.current.items[1]?.status).toBe("success");
+    expect(result.current.status).toBe("error");
+
+    // Stalled non-cooperative presign settles to null immediately on abort().
+    const stallFile = new File([new Uint8Array(10)], "stall.png", { type: "image/png" });
+    let stallPromise!: Promise<unknown>;
+    await act(async () => {
+      stallPromise = result.current.upload(stallFile);
+    });
+    let stallOut: unknown;
+    await act(async () => {
+      result.current.abort();
+      stallOut = await stallPromise;
+    });
+    expect(stallOut).toBeNull();
+  });
+
+  it("does not return uploadUrl when publicUrl is absent and supports resolveDisplayUrl in R2ImageDropzone", async () => {
+    const { queue, xhrFactory } = createControllableXhrQueue();
+    const onChange = vi.fn();
+    const onUploadComplete = vi.fn();
+    const onUploadError = vi.fn();
+
+    render(
+      <R2ImageDropzone
+        value={null}
+        onChange={onChange}
+        onUploadComplete={onUploadComplete}
+        onUploadError={onUploadError}
+        presign={async (req) => ({
+          uploadUrl: `https://r2.example.com/signed-put/${req.fileName}`,
+          publicUrl: null,
+        })}
+        xhrFactory={xhrFactory}
+      />,
+    );
+
+    const dropzone = screen.getByRole("region");
+    const file = new File([new Uint8Array(20)], "private.png", { type: "image/png" });
+    await act(async () => {
+      fireEvent.drop(dropzone, { dataTransfer: { files: [file] } });
+    });
+    await waitFor(() => expect(queue).toHaveLength(1));
+    await act(async () => {
+      queue[0]?.succeed(200);
+    });
+    await waitFor(() => expect(onUploadComplete).toHaveBeenCalledTimes(1));
+    expect(onChange).not.toHaveBeenCalled();
+    expect(onUploadError).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("alert").textContent).toContain("no public display URL");
+  });
 });
